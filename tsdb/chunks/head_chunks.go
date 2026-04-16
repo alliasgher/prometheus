@@ -423,27 +423,37 @@ func repairLastChunkFile(files map[int]string) (_ map[int]string, returnErr erro
 		return files, nil
 	}
 
-	f, err := os.Open(files[lastFile])
+	info, err := os.Stat(files[lastFile])
 	if err != nil {
-		return files, fmt.Errorf("open file during last head chunk file repair: %w", err)
+		return files, fmt.Errorf("stat file during last head chunk file repair: %w", err)
 	}
 
-	buf := make([]byte, MagicChunksSize)
-	size, err := f.Read(buf)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return files, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return files, fmt.Errorf("close file during last head chunk file repair: %w", err)
+	// Skip opening when the file is too small for a magic number; the open+close can race with Remove on Windows.
+	corrupted := info.Size() < int64(MagicChunksSize)
+	if !corrupted {
+		f, err := os.Open(files[lastFile])
+		if err != nil {
+			return files, fmt.Errorf("open file during last head chunk file repair: %w", err)
+		}
+
+		buf := make([]byte, MagicChunksSize)
+		_, err = f.Read(buf)
+		if err != nil && !errors.Is(err, io.EOF) {
+			_ = f.Close()
+			return files, fmt.Errorf("failed to read magic number during last head chunk file repair: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return files, fmt.Errorf("close file during last head chunk file repair: %w", err)
+		}
+
+		// NOTE: we should not check for wrong magic number here because that error
+		// needs to be sent up the function called (already done elsewhere)
+		// for proper repair mechanism to happen in the Head.
+		corrupted = binary.BigEndian.Uint32(buf) == 0
 	}
 
-	// We either don't have enough bytes for the magic number or the magic number is 0.
-	// NOTE: we should not check for wrong magic number here because that error
-	// needs to be sent up the function called (already done elsewhere)
-	// for proper repair mechanism to happen in the Head.
-	if size < MagicChunksSize || binary.BigEndian.Uint32(buf) == 0 {
-		// Corrupt file, hence remove it.
-		if err := os.RemoveAll(files[lastFile]); err != nil {
+	if corrupted {
+		if err := os.Remove(files[lastFile]); err != nil {
 			return files, fmt.Errorf("delete corrupted, empty head chunk file during last file repair: %w", err)
 		}
 		delete(files, lastFile)
